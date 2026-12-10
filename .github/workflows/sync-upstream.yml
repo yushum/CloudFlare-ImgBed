@@ -45,22 +45,49 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: false
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'pushed=false' >> "$GITHUB_OUTPUT"
+
+          # Use the exact commit already fetched and checked by the breaking-update guard.
+          upstream_sha=$(git rev-parse --verify 'refs/remotes/cloudflare-imgbed-upstream/main^{commit}')
+          base_sha=$(git rev-parse --verify 'HEAD^{commit}')
+          if git merge-base --is-ancestor "$upstream_sha" "$base_sha"; then
+            echo 'Upstream is already integrated; nothing to push or deploy.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Check incoming history too: a workflow edit and its later revert still enter the fork.
+          workflow_commit=$(git log --full-history -1 --format=%H "$base_sha..$upstream_sha" -- .github/workflows/)
+          if [[ -n "$workflow_commit" ]]; then
+            echo 'review_required=true' >> "$GITHUB_OUTPUT"
+            {
+              echo '## ⏸️ 上游工作流变更，需人工审核 / Upstream workflow changes require review'
+              echo
+              echo '本次未同步、未部署。请先审核并手动合并上游工作流变更，之后普通更新会恢复自动同步。'
+              printf 'Upstream commit: `%s`\n' "$upstream_sha"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo '::warning title=Upstream sync paused::Review upstream workflow changes before merging. No changes were pushed or deployed.'
+            exit 0
+          fi
+
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              merge --no-edit "$upstream_sha"
+          # Never force push: GitHub rejects non-fast-forward updates to a concurrently updated main.
+          git push origin HEAD:refs/heads/main
+          echo 'pushed=true' >> "$GITHUB_OUTPUT"
+          printf 'Synced upstream commit `%s`.\n' "$upstream_sha" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Complete breaking update notices
-        if: steps.sync.outcome == 'success'
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.review_required != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
       - name: Trigger Worker deploy
-        if: steps.sync.outcome == 'success'
+        if: steps.sync.outputs.pushed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
@@ -69,16 +96,7 @@ jobs:
         if: failure() && steps.sync.outcome == 'failure'
         run: |
           {
-            echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
-            echo
-            echo "上游同步步骤未能完成。若上游近期修改了 workflow 文件，GitHub 可能会暂停包含 workflow 变更的自动同步；也可能是当前 Fork 的 Actions 权限或同步权限发生了变化。"
-            echo
-            echo "The upstream synchronization step could not be completed. If the upstream workflow files changed recently, GitHub may pause automatic synchronization that includes workflow changes. The issue may also be related to Actions or synchronization permissions in this fork."
-            echo
-            echo "建议先在 GitHub 页面手动执行一次 **Sync fork**，确认 Actions 具有读写权限后，再重新运行本工作流。"
-            echo
-            echo "Please manually use **Sync fork** on GitHub, confirm that Actions has read and write permissions, and then rerun this workflow."
+            echo '## ❌ 上游同步失败 / Upstream synchronization failed'
+            echo '请检查上一步日志中的 Git 合并或推送错误。没有触发部署。'
+            echo 'See the previous step for the merge or push error. Deployment was not triggered.'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。若上游近期修改了 workflow 文件，请先在 GitHub 页面手动执行一次 Sync Fork，然后重新运行本工作流。"
-          echo "[Error] The upstream sync could not be completed. If the upstream workflow files changed recently, manually run Sync Fork on GitHub and then rerun this workflow."
-          exit 1
